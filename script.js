@@ -2,7 +2,7 @@
 // client of type "Web application" in the Google Cloud project that has the
 // Google Health API enabled, with https://foxxo.github.io as an authorized
 // JavaScript origin and REDIRECT_URI as an authorized redirect URI.
-const GOOGLE_CLIENT_ID = 'YOUR_CLIENT_ID.apps.googleusercontent.com';
+const GOOGLE_CLIENT_ID = '850622168568-ha9batbbqrkardaaeskl0f653ukvfh8i.apps.googleusercontent.com';
 const REDIRECT_URI = 'https://foxxo.github.io/fitdash/';
 const GOOGLE_SCOPES = [
     'https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly',

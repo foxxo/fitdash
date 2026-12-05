@@ -1,7 +1,19 @@
-const CLIENT_ID = '23PXJV';
+// Google Health API (replaces the legacy Fitbit Web API). Create an OAuth
+// client of type "Web application" in the Google Cloud project that has the
+// Google Health API enabled, with https://foxxo.github.io as an authorized
+// JavaScript origin and REDIRECT_URI as an authorized redirect URI.
+const GOOGLE_CLIENT_ID = 'YOUR_CLIENT_ID.apps.googleusercontent.com';
 const REDIRECT_URI = 'https://foxxo.github.io/fitdash/';
-const AUTH_URL = `https://www.fitbit.com/oauth2/authorize?response_type=token&client_id=${CLIENT_ID}&redirect_uri=${REDIRECT_URI}&scope=activity%20heartrate%20sleep%20profile&expires_in=604800`;
-const NETLIFY_BASE = "https://fitdashproxy.netlify.app/.netlify/functions/fitbit-proxy";
+const GOOGLE_SCOPES = [
+    'https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly',
+    'https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly',
+    'https://www.googleapis.com/auth/googlehealth.sleep.readonly',
+];
+const HEALTH_API = 'https://health.googleapis.com/v4/users/me/dataTypes';
+
+const TOKEN_KEY = 'google_access_token';
+const TOKEN_EXPIRES_KEY = 'google_token_expires_at';
+const OAUTH_STATE_KEY = 'google_oauth_state';
 
 const DRINKS_SHEET_ID = '1L0SoHJxTgcAC4EaV5kdM05FIprhEHlqa8_C13LnQ_VI';
 const DRINKS_SHEET_URL = `https://docs.google.com/spreadsheets/d/${DRINKS_SHEET_ID}/export?format=csv`;
@@ -123,36 +135,77 @@ async function fetchDrinksByDate() {
     return map;
 }
 
-async function fitbitFetch(targetUrl, init = {}) {
-    // prefer header passed in, otherwise attach stored token
-    const token = localStorage.getItem('fitbit_access_token');
-    const authHeader =
-        (init.headers && (init.headers.Authorization || init.headers.authorization)) ||
-        (token ? `Bearer ${token}` : undefined);
+function getAccessToken() {
+    const token = localStorage.getItem(TOKEN_KEY);
+    const expiresAt = Number(localStorage.getItem(TOKEN_EXPIRES_KEY) || 0);
+    // Treat tokens within a minute of expiry as already expired.
+    if (!token || Date.now() > expiresAt - 60000) return null;
+    return token;
+}
 
-    const payload = {
-        url: targetUrl,
-        method: init.method || 'GET',
-        headers: authHeader ? { Authorization: authHeader } : {},
-        // NOTE: If you ever need to proxy a POST with a body to Fitbit, add: body: init.body
-    };
-
-    const res = await fetch(NETLIFY_BASE, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        redirect: 'follow',
+// Google Health serves CORS for browser origins, so this hits the API
+// directly (the old Netlify proxy is no longer needed). On an expired or
+// rejected token, bounce through Google auth; with consent already granted
+// that redirect comes straight back without a prompt.
+async function healthFetch(path, { method = 'GET', query, body } = {}) {
+    const token = getAccessToken();
+    if (!token) {
+        safeRedirectToAuth();
+        throw new Error('Google Health token missing or expired');
+    }
+    const url = new URL(`${HEALTH_API}/${path}`);
+    for (const [k, v] of Object.entries(query || {})) {
+        if (v != null) url.searchParams.set(k, v);
+    }
+    const res = await fetch(url, {
+        method,
+        headers: {
+            Authorization: `Bearer ${token}`,
+            ...(body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
     });
-
-    // Forward non-2xx for easier debugging
+    if (res.status === 401) {
+        localStorage.removeItem(TOKEN_KEY);
+        safeRedirectToAuth();
+        throw new Error('Google Health token rejected');
+    }
     if (!res.ok) {
         const txt = await res.text().catch(() => '');
-        console.warn('fitbitFetch proxy error', res.status, txt);
+        console.warn('healthFetch error', res.status, path, txt);
     }
     return res;
 }
 
+// GET dataPoints (or dataPoints:reconcile) across all pages. Returns null on error.
+async function listDataPoints(dataType, filter, pageSize) {
+    const points = [];
+    let pageToken;
+    do {
+        const res = await healthFetch(`${dataType}/dataPoints`, { query: { filter, pageSize, pageToken } });
+        if (!res.ok) return null;
+        const data = await res.json();
+        points.push(...(data.dataPoints || []));
+        pageToken = data.nextPageToken || undefined;
+    } while (pageToken);
+    return points;
+}
 
+function addDays(date, n) {
+    const d = new Date(date);
+    d.setHours(0, 0, 0, 0);
+    d.setDate(d.getDate() + n);
+    return d;
+}
+
+function toCivilDate(date) {
+    return { year: date.getFullYear(), month: date.getMonth() + 1, day: date.getDate() };
+}
+
+// Filter clause for a [day, nextDay) range on a field that takes ISO dates.
+function dayFilter(field, date) {
+    return `${field} >= "${getLocalDateString(date)}" AND ${field} < "${getLocalDateString(addDays(date, 1))}"`;
+}
 
 let currentStartDate = new Date();
 currentStartDate.setHours(0, 0, 0, 0);
@@ -226,52 +279,40 @@ function findSleepPhaseAt(timestampMs) {
 }
 
 async function fetchWorkoutSessions(date) {
-    const accessToken = localStorage.getItem('fitbit_access_token');
-    const formattedDate = getLocalDateString(date);
-
-    const response = await fitbitFetch(`https://api.fitbit.com/1/user/-/activities/list.json?afterDate=${formattedDate}T00:00:00&sort=asc&limit=100&offset=0`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-    });
-
-    if (!response.ok) return [];
-
-    const data = await response.json();
-    return data.activities.map(act => ({
-        start: new Date(act.startTime),
-        end: new Date(new Date(act.startTime).getTime() + act.duration),
-        activityName: act.activityName || '',
-        calories: act.calories,
-    }));
+    try {
+        const points = await listDataPoints('exercise', dayFilter('exercise.interval.civil_start_time', date), 25);
+        if (!points) return [];
+        return points
+            .map(p => p.exercise)
+            .filter(ex => ex?.interval?.startTime && ex.interval.endTime)
+            .map(ex => ({
+                start: new Date(ex.interval.startTime),
+                end: new Date(ex.interval.endTime),
+                activityName: ex.displayName || ex.exerciseType || '',
+                calories: ex.metricsSummary?.caloriesKcal ?? 0,
+            }))
+            .sort((a, b) => a.start - b.start);
+    } catch (e) {
+        console.warn('fetchWorkoutSessions error', e);
+        return [];
+    }
 }
 
 async function fetchHRVSummary(date) {
-    const accessToken = localStorage.getItem('fitbit_access_token');
     const d = getLocalDateString(date);
-
-    // First try the 1d form
-    let res = await fitbitFetch(`https://api.fitbit.com/1/user/-/hrv/date/${d}/1d.json`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-    });
-
-    // Fallback to the plain date form if needed
-    if (!res.ok) {
-        res = await fitbitFetch(`https://api.fitbit.com/1/user/-/hrv/date/${d}.json`, {
-            headers: { Authorization: `Bearer ${accessToken}` },
-        });
+    try {
+        const points = await listDataPoints('daily-heart-rate-variability', dayFilter('daily_heart_rate_variability.date', date));
+        const value = points?.[0]?.dailyHeartRateVariability;
+        if (!value) return null;
+        return {
+            date: d,
+            dailyRmssd: value.averageHeartRateVariabilityMilliseconds ?? null,
+            deepRmssd: value.deepSleepRootMeanSquareOfSuccessiveDifferencesMilliseconds ?? null,
+        };
+    } catch (e) {
+        console.warn('fetchHRVSummary error', e);
+        return null;
     }
-
-    if (!res.ok) return null;
-
-    const data = await res.json();
-    // The shape typically looks like:
-    // { "hrv": [ { "dateTime": "YYYY-MM-DD", "value": { "dailyRmssd": 34, "deepRmssd": 42 } } ] }
-    const item = (data.hrv && data.hrv[0]) || null;
-    const value = item?.value || {};
-    return {
-        date: d,
-        dailyRmssd: value.dailyRmssd ?? null,
-        deepRmssd: value.deepRmssd ?? null,
-    };
 }
 
 
@@ -396,38 +437,38 @@ const workoutEmojiPlugin = {
 };
 
 
+// Google stage enum -> the stage keys the overlay colors and tooltip use.
+const SLEEP_STAGE_KEYS = {
+    AWAKE: 'wake', LIGHT: 'light', DEEP: 'deep', REM: 'rem', ASLEEP: 'asleep', RESTLESS: 'restless',
+};
+
 async function fetchSleepPhases(date) {
-    const accessToken = localStorage.getItem('fitbit_access_token');
-    const formattedDate = getLocalDateString(date);
+    // Like Fitbit's sleep/date/{d}, take the sessions that end on this day.
+    let points;
+    try {
+        points = await listDataPoints('sleep', dayFilter('sleep.interval.civil_end_time', date), 25);
+    } catch (e) {
+        console.warn('fetchSleepPhases error', e);
+        return { phases: [], summary: null };
+    }
+    if (!points) return { phases: [], summary: null };
 
-    const response = await fitbitFetch(`https://api.fitbit.com/1.2/user/-/sleep/date/${formattedDate}.json`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-    });
-
-    if (!response.ok) return { phases: [], summary: null };
-
-    const data = await response.json();
-    const sleepEntries = data.sleep || [];
     const phases = [];
-    // `asleep` comes from Fitbit's classic-mode tracking (naps / short sessions); it counts toward total.
+    // `asleep` comes from classic-mode tracking (naps / short sessions); it counts toward total.
     const summaryTotals = { light: 0, deep: 0, rem: 0, asleep: 0 };
 
-    for (const session of sleepEntries) {
-        if (session.levels) {
-            if (session.levels.data) {
-                for (const stage of session.levels.data) {
-                    phases.push({
-                        start: new Date(stage.dateTime),
-                        end: new Date(new Date(stage.dateTime).getTime() + stage.seconds * 1000),
-                        stage: stage.level
-                    });
-                }
-            }
-            if (session.levels.summary) {
-                for (const stage of ['light', 'deep', 'rem', 'asleep']) {
-                    summaryTotals[stage] += session.levels.summary[stage]?.minutes ?? 0;
-                }
-            }
+    for (const { sleep } of points) {
+        if (!sleep) continue;
+        for (const stage of sleep.stages || []) {
+            phases.push({
+                start: new Date(stage.startTime),
+                end: new Date(stage.endTime),
+                stage: SLEEP_STAGE_KEYS[stage.type] || String(stage.type).toLowerCase(),
+            });
+        }
+        for (const st of sleep.summary?.stagesSummary || []) {
+            const key = SLEEP_STAGE_KEYS[st.type];
+            if (key in summaryTotals) summaryTotals[key] += Number(st.minutes) || 0;
         }
     }
 
@@ -437,41 +478,78 @@ async function fetchSleepPhases(date) {
     return { phases, summary };
 }
 
-async function fetchDailySummary(date) {
-    const accessToken = localStorage.getItem('fitbit_access_token');
-    const formattedDate = getLocalDateString(date);
-
-    const response = await fitbitFetch(`https://api.fitbit.com/1/user/-/activities/heart/date/${formattedDate}/1d.json`, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-    });
-
-    if (!response.ok) return { restingHR: null, calories: null };
-
-    const data = await response.json();
-    const value = data['activities-heart']?.[0]?.value || {};
-
-    const restingHR = value.restingHeartRate || null;
-    const calories = (value.heartRateZones || []).reduce((sum, zone) => sum + (zone.caloriesOut || 0), 0);
-
-    return { restingHR, calories: Math.round(calories) };
+async function fetchRestingHR(date) {
+    const points = await listDataPoints('daily-resting-heart-rate', dayFilter('daily_resting_heart_rate.date', date));
+    const bpm = Number(points?.[0]?.dailyRestingHeartRate?.beatsPerMinute);
+    return bpm > 0 ? bpm : null;
 }
 
+async function fetchTotalCalories(date) {
+    const res = await healthFetch('total-calories/dataPoints:dailyRollUp', {
+        method: 'POST',
+        body: {
+            range: {
+                start: { date: toCivilDate(date) },
+                end: { date: toCivilDate(addDays(date, 1)) },
+            },
+            windowSizeDays: 1,
+        },
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const kcal = data.rollupDataPoints?.[0]?.totalCalories?.kcalSum;
+    return kcal != null ? Math.round(kcal) : null;
+}
+
+async function fetchDailySummary(date) {
+    try {
+        const [restingHR, calories] = await Promise.all([fetchRestingHR(date), fetchTotalCalories(date)]);
+        return { restingHR, calories };
+    } catch (e) {
+        console.warn('fetchDailySummary error', e);
+        return { restingHR: null, calories: null };
+    }
+}
+
+// Heart rate is stored at 1-second resolution; roll it up into 1-minute
+// averages to match the old Fitbit 1min intraday series. Returns
+// [{ time: 'HH:mm:ss', value }] in ascending order, as addDataToChart expects.
 async function fetchHeartRateDataForDate(date) {
-    const accessToken = localStorage.getItem('fitbit_access_token');
     const formattedDate = getLocalDateString(date);
     if (loadedDates.has(formattedDate)) return [];
     loadedDates.add(formattedDate);
 
     try {
-        const response = await fitbitFetch(`https://api.fitbit.com/1/user/-/activities/heart/date/${formattedDate}/1d/1min.json`, {
-            headers: { Authorization: `Bearer ${accessToken}` },
-        });
+        const start = addDays(date, 0);
+        const end = new Date(Math.min(addDays(date, 1).getTime(), Date.now()));
+        const windows = [];
+        let pageToken;
+        do {
+            const res = await healthFetch('heart-rate/dataPoints:rollUp', {
+                method: 'POST',
+                body: {
+                    range: { startTime: start.toISOString(), endTime: end.toISOString() },
+                    windowSize: '60s',
+                    pageSize: 1500,
+                    pageToken,
+                },
+            });
+            if (!res.ok) throw new Error('Failed to fetch HR');
+            const data = await res.json();
+            windows.push(...(data.rollupDataPoints || []));
+            pageToken = data.nextPageToken || undefined;
+        } while (pageToken);
 
-        if (!response.ok) throw new Error('Failed to fetch HR');
-
-        const data = await response.json();
-        return data["activities-heart-intraday"].dataset || [];
+        return windows
+            .filter(w => w.heartRate?.beatsPerMinuteAvg != null)
+            .map(w => ({ t: new Date(w.startTime), value: Math.round(w.heartRate.beatsPerMinuteAvg) }))
+            .sort((a, b) => a.t - b.t)
+            .map(({ t, value }) => ({
+                time: [t.getHours(), t.getMinutes(), t.getSeconds()].map(n => String(n).padStart(2, '0')).join(':'),
+                value,
+            }));
     } catch (err) {
+        console.warn('fetchHeartRateDataForDate error', formattedDate, err);
         loadedDates.delete(formattedDate);
         return [];
     }
@@ -1321,79 +1399,82 @@ document.getElementById('heartrateChart').addEventListener('mousedown', (event) 
 });
 
 function getHashParam(name) {
-    const m = window.location.hash.match(new RegExp(`${name}=([^&]*)`));
-    return m ? decodeURIComponent(m[1]) : null;
+    return new URLSearchParams(window.location.hash.slice(1)).get(name);
 }
 
+// Google's client-side (implicit) OAuth flow: no client secret, 1-hour access
+// tokens, no refresh token. Once consent is granted, re-auth is a quick
+// redirect round-trip with no prompt.
 function safeRedirectToAuth() {
     // prevent loops
+    if (localStorage.getItem('auth_in_progress') === '1') return;
     localStorage.setItem('auth_in_progress', '1');
-    window.location.href = AUTH_URL;
+    const state = crypto.randomUUID();
+    sessionStorage.setItem(OAUTH_STATE_KEY, state);
+    const params = new URLSearchParams({
+        client_id: GOOGLE_CLIENT_ID,
+        redirect_uri: REDIRECT_URI,
+        response_type: 'token',
+        scope: GOOGLE_SCOPES.join(' '),
+        include_granted_scopes: 'true',
+        state,
+    });
+    window.location.href = `https://accounts.google.com/o/oauth2/v2/auth?${params}`;
 }
 
-async function testToken(token) {
-    try {
-        const res = await fitbitFetch('https://api.fitbit.com/1/user/-/profile.json', {
-            headers: { Authorization: `Bearer ${token}` }
-        });
-        if (res.status === 401) return false;   // definitely invalid
-        if (!res.ok) {
-            // transient error (proxy hiccup, 5xx, etc.) -> don't invalidate token
-            console.warn('testToken non-OK:', res.status);
-            return true;
-        }
-        return true;
-    } catch (e) {
-        console.warn('testToken error (treat as transient):', e);
-        return true;
+function handleAuthCallback() {
+    const accessToken = getHashParam('access_token');
+    const error = getHashParam('error');
+    if (!accessToken && !error) return;
+
+    const expectedState = sessionStorage.getItem(OAUTH_STATE_KEY);
+    sessionStorage.removeItem(OAUTH_STATE_KEY);
+    // Strip hash without reloading to avoid double-runs
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+
+    if (error) {
+        console.error('Google auth failed:', error);
+        return;
     }
+    if (!expectedState || getHashParam('state') !== expectedState) {
+        console.error('Google auth state mismatch; ignoring token.');
+        return;
+    }
+    const expiresIn = Number(getHashParam('expires_in')) || 3600;
+    localStorage.setItem(TOKEN_KEY, accessToken);
+    localStorage.setItem(TOKEN_EXPIRES_KEY, String(Date.now() + expiresIn * 1000));
+    localStorage.removeItem('auth_in_progress');
 }
 
 async function initApp() {
-    // 1) Handle callback (hash) first
-    const accessFromHash = getHashParam('access_token');
-    if (accessFromHash) {
-        localStorage.setItem('fitbit_access_token', accessFromHash);
-        localStorage.removeItem('auth_in_progress');
-        // Strip hash without reloading to avoid double-runs
-        history.replaceState(null, '', window.location.pathname + window.location.search);
-    }
+    // Old Fitbit token is useless against the new API.
+    localStorage.removeItem('fitbit_access_token');
 
-    const token = localStorage.getItem('fitbit_access_token');
+    // 1) Handle callback (hash) first. Read the hash before anything clears it.
+    const hash = window.location.hash;
+    handleAuthCallback();
 
-    // 2) If no token…
-    if (!token) {
-        // If we just came from Fitbit and still no token, stop ping-ponging
-        const cameFromFitbit = document.referrer && document.referrer.includes('fitbit.com');
-        const alreadyAuthing = localStorage.getItem('auth_in_progress') === '1';
-
-        if (cameFromFitbit || alreadyAuthing) {
-            console.error('Auth failed or cancelled. Not redirecting again.');
-            // (Optional) show a UI to retry auth
+    // 2) If no usable token…
+    if (!getAccessToken()) {
+        // If we just came back from Google and still have no token, stop ping-ponging
+        if (/(access_token|error)=/.test(hash)) {
+            console.error('Auth failed or cancelled. Not redirecting again. Use Re-auth to retry.');
+            localStorage.removeItem('auth_in_progress');
             return;
         }
-
-        // Start one controlled auth attempt
+        localStorage.removeItem('auth_in_progress');
         safeRedirectToAuth();
         return;
     }
 
-    // 3) Validate token (but be forgiving on transient failures)
-    const valid = await testToken(token);
-    if (!valid) {
-        // Only clear on confirmed 401 invalid token
-        localStorage.removeItem('fitbit_access_token');
-        safeRedirectToAuth();
-        return;
-    }
-
-    // 4) Ready
+    // 3) Ready. A rejected token is caught by healthFetch (401 -> re-auth).
     fetchHeartRateData();
 }
 window.onload = initApp;
 
 document.getElementById('reauthBtn').addEventListener('click', () => {
-    localStorage.removeItem('fitbit_access_token');
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(TOKEN_EXPIRES_KEY);
     localStorage.removeItem('auth_in_progress');
     safeRedirectToAuth();
 });

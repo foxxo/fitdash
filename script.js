@@ -1423,9 +1423,12 @@ function safeRedirectToAuth() {
 }
 
 function handleAuthCallback() {
+    // Read every param before stripping the hash below.
     const accessToken = getHashParam('access_token');
     const error = getHashParam('error');
     if (!accessToken && !error) return;
+    const returnedState = getHashParam('state');
+    const expiresIn = Number(getHashParam('expires_in')) || 3600;
 
     const expectedState = sessionStorage.getItem(OAUTH_STATE_KEY);
     sessionStorage.removeItem(OAUTH_STATE_KEY);
@@ -1436,11 +1439,10 @@ function handleAuthCallback() {
         console.error('Google auth failed:', error);
         return;
     }
-    if (!expectedState || getHashParam('state') !== expectedState) {
+    if (!expectedState || returnedState !== expectedState) {
         console.error('Google auth state mismatch; ignoring token.');
         return;
     }
-    const expiresIn = Number(getHashParam('expires_in')) || 3600;
     localStorage.setItem(TOKEN_KEY, accessToken);
     localStorage.setItem(TOKEN_EXPIRES_KEY, String(Date.now() + expiresIn * 1000));
     localStorage.removeItem('auth_in_progress');
